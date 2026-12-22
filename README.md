@@ -9,6 +9,33 @@ A lightweight C++ / Qt5 (or Qt6) client-server system monitoring suite. Client a
 - **`ServerUI`** (`Qt Widgets` + `QtSql` + `QtCharts`): Tabbed server console featuring live fleet overview cards, time-series resource charts, searchable telemetry explorer with safe CSV export, and color-coded server logs.
 - **`ClientUI`** (`Qt Widgets`): Live agent dashboard showing real-time CPU/RAM/disk cards, host metadata, connection status, and activity logs.
 
+## Screenshots
+
+### Server Console — Live Fleet Overview
+Summary cards, online status, threshold color coding (`>= 70%` warning, `>= 90%` critical), and double-click drill-down into charts.
+
+![ServerUI Overview](docs/screenshots/server-overview.png)
+
+### Server Console — Resource Usage Charts
+Real-time CPU, RAM, and Disk utilization plotted on a timestamp axis with series toggles and latest/peak summary stats.
+
+![ServerUI Charts](docs/screenshots/server-charts.png)
+
+### Server Console — Data Explorer
+Parameterized search across `system_Info` and `client_details` with row limits and formula-safe CSV export.
+
+![ServerUI Data Explorer](docs/screenshots/server-data-explorer.png)
+
+### Server Console — Live Server Logs
+Color-coded, bounded live output from the managed server process.
+
+![ServerUI Logs](docs/screenshots/server-logs.png)
+
+### Client Agent Dashboard
+Real-time host CPU, memory, and disk utilization cards, network metadata, connection badge, and activity feed.
+
+![ClientUI Dashboard](docs/screenshots/client-dashboard.png)
+
 ## Dependencies (Ubuntu 22.04 / 24.04)
 
 ```bash
