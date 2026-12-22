@@ -1,81 +1,147 @@
-#include <iostream> 
-#include <fstream>
-#include <nlohmann/json.hpp>
 #include <boost/asio.hpp>
-#include <server.h>
-#include <DatabaseInitializer.h>
+#include <nlohmann/json.hpp>
+#include <sys/stat.h>
 
-using namespace boost::asio;
-using json = nlohmann::json;
-struct DBConfig {
-    std::string dbAddress_;
-    std::string dbUser_;
-    std::string dbPassword_;
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
 
-    DBConfig& operator=(const json& j) {
-        dbAddress_ = j.at("dbAddress").get<std::string>();
-        dbUser_ = j.at("dbUser").get<std::string>();
-        dbPassword_ = j.at("dbPassword").get<std::string>();
-        return *this;
-    }
-    
-};
-struct AuthConfig {
-    std::string key_;
-    int port_;
+#include "DatabaseInitializer.h"
+#include "server.h"
 
-    AuthConfig& operator=(const json& j) {
-        key_ = j.at("authKey").get<std::string>();
-        port_ = j.at("port").get<int>();
-        return *this;
-    }
+namespace fs = std::filesystem;
+
+namespace {
+
+struct AppConfig {
+    DbSettings db;
+    ServerOptions server;
 };
 
-struct CertificateConfig {
-    std::string serverCrt_;
-    std::string sereverKey_;
+std::string envOr(const char* name, const std::string& fallback) {
+    const char* v = std::getenv(name);
+    return (v && *v) ? std::string(v) : fallback;
+}
 
-    CertificateConfig& operator=(const json& j) {
-        serverCrt_ = j.at("serverCrt").get<std::string>();
-        sereverKey_ = j.at("serverKey").get<std::string>();
-        return *this;
+// Relative certificate paths are resolved against the config file's folder so
+// the server works regardless of the current working directory.
+std::string resolvePath(const fs::path& base, const std::string& p) {
+    if (p.empty()) return p;
+    fs::path path(p);
+    return path.is_absolute() ? path.string() : (base / path).lexically_normal().string();
+}
+
+void warnIfWorldReadable(const fs::path& file) {
+    struct stat st{};
+    if (::stat(file.c_str(), &st) == 0 && (st.st_mode & (S_IRWXG | S_IRWXO))) {
+        std::cerr << "WARNING: " << file << " is accessible by other users; run: chmod 600 " << file
+                  << std::endl;
     }
-};
- 
-int main() { 
+}
+
+AppConfig loadConfig(const fs::path& file) {
+    std::ifstream in(file);
+    if (!in) throw std::runtime_error("failed to open configuration file: " + file.string());
+    const json j = json::parse(in);
+    const fs::path base = fs::absolute(file).parent_path();
+
+    AppConfig cfg;
+    std::string cert;
+    std::string key;
+
+    if (j.is_array()) {
+        // Legacy layout: [ {db...}, {authKey, port}, {serverCrt, serverKey} ]
+        const auto& d = j.at(0);
+        std::string addr = d.at("dbAddress").get<std::string>();
+        auto colon = addr.rfind(':');
+        cfg.db.host = addr.substr(0, colon);
+        if (colon != std::string::npos) cfg.db.port = static_cast<unsigned short>(std::stoi(addr.substr(colon + 1)));
+        cfg.db.user = d.at("dbUser").get<std::string>();
+        cfg.db.password = d.value("dbPassword", "");
+        cfg.db.schema = d.value("dbName", cfg.db.schema);
+        cfg.server.authKey = j.at(1).value("authKey", "");
+        cfg.server.port = j.at(1).at("port").get<unsigned short>();
+        cert = j.at(2).at("serverCrt").get<std::string>();
+        key = j.at(2).at("serverKey").get<std::string>();
+    } else {
+        const auto& d = j.at("database");
+        cfg.db.host = d.value("host", cfg.db.host);
+        cfg.db.port = d.value("port", cfg.db.port);
+        cfg.db.user = d.at("user").get<std::string>();
+        cfg.db.password = d.value("password", "");
+        cfg.db.schema = d.value("name", cfg.db.schema);
+
+        const auto& s = j.at("server");
+        cfg.server.bindAddress = s.value("bindAddress", cfg.server.bindAddress);
+        cfg.server.port = s.value("port", cfg.server.port);
+        cfg.server.authKey = s.value("authKey", "");
+        cfg.server.alertThreshold = s.value("alertThreshold", cfg.server.alertThreshold);
+        cfg.server.maxClients = s.value("maxClients", cfg.server.maxClients);
+
+        const auto& t = j.at("tls");
+        cert = t.at("certificate").get<std::string>();
+        key = t.at("privateKey").get<std::string>();
+        cfg.server.keyPassword = t.value("privateKeyPassword", "");
+    }
+
+    // Secrets may be supplied via environment instead of being stored on disk.
+    cfg.db.password = envOr("MONITOR_DB_PASSWORD", cfg.db.password);
+    cfg.server.authKey = envOr("MONITOR_AUTH_KEY", cfg.server.authKey);
+    cfg.server.keyPassword = envOr("MONITOR_TLS_KEY_PASSWORD", cfg.server.keyPassword);
+
+    cfg.server.certFile = resolvePath(base, cert);
+    cfg.server.keyFile = resolvePath(base, key);
+
+    if (cfg.server.authKey.empty()) {
+        throw std::runtime_error("authKey is empty: set server.authKey or MONITOR_AUTH_KEY");
+    }
+    if (cfg.server.authKey.size() < 16) {
+        std::cerr << "WARNING: authKey is shorter than 16 characters; use a long random value "
+                     "(e.g. `openssl rand -hex 32`)." << std::endl;
+    }
+    if (cfg.db.user == "root") {
+        std::cerr << "WARNING: connecting to MySQL as root; create a least-privilege user instead." << std::endl;
+    }
+    return cfg;
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
     try {
-        std::cin.clear();
-        fflush(stdin);
-        std::string config;
-        std::cin >> config;
-
-        //reading configuration file config.json
-        std::ifstream configFile(config);
-        if (!configFile.is_open()) {
-            throw std::runtime_error("Failed to open Configuration file");
+        std::string configPath;
+        if (argc > 1) {
+            configPath = argv[1];
+        } else {
+            // The Qt launcher passes the path on stdin.
+            std::getline(std::cin, configPath);
         }
-        json configJson;
-        configFile >> configJson;
-        configFile.close();
+        if (configPath.empty()) throw std::runtime_error("usage: Server <config.json>");
 
-        DBConfig dbConfig;
-        dbConfig = configJson[0];
-        AuthConfig authConfig;
-        authConfig = configJson[1];
-        CertificateConfig certConfig;
-        certConfig = configJson[2];
+        warnIfWorldReadable(configPath);
+        AppConfig cfg = loadConfig(configPath);
 
-        boost::asio::io_context ioc_;
+        net::io_context ioc{1};
 
-        DatabaseInitializer dbInitializer(dbConfig.dbAddress_, dbConfig.dbUser_, dbConfig.dbPassword_);
-        dbInitializer.initializeDatabase();
+        DatabaseInitializer db(cfg.db);
+        db.initializeDatabase();
 
-        Server server(ioc_, authConfig.key_, authConfig.port_, dbInitializer, certConfig.serverCrt_, certConfig.sereverKey_);
-        ioc_.run();
+        Server server(ioc, cfg.server, db);
+        server.run();
+
+        // Async-signal-safe shutdown (the old handler used iostreams/exit()).
+        net::signal_set signals(ioc, SIGINT, SIGTERM);
+        signals.async_wait([&ioc](const beast::error_code&, int) {
+            std::cout << "\nServer shutting down." << std::endl;
+            ioc.stop();
+        });
+
+        ioc.run();
+    } catch (const std::exception& e) {
+        std::cerr << "Fatal: " << e.what() << std::endl;
+        return 1;
     }
-    catch(const std::exception& e) {
-        std::cout << "Exception: " << e.what() << std::endl;
-    }
- 
-    return 0; 
+    return 0;
 }

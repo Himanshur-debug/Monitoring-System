@@ -1,42 +1,55 @@
-cmake_minimum_required(VERSION 3.22)
+cmake_minimum_required(VERSION 3.16)
 
-project(Client VERSION 0.0.1 LANGUAGES CXX)
+project(MonitoringSystem VERSION 1.0.0 LANGUAGES CXX)
 
-find_package(Boost 1.80.0 REQUIRED)
-find_package(OpenSSL REQUIRED)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-add_subdirectory(Server)
-add_subdirectory(Client)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
-target_include_directories(${PROJECT_NAME}
-    PUBLIC
-        $<INSTALL_INTERFACE:/include>
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        ${Boost_INCLUDE_DIRS}
-)
+option(MONITOR_BUILD_SERVER "Build the monitoring server" ON)
+option(MONITOR_BUILD_CLIENT "Build the monitoring client" ON)
+option(MONITOR_BUILD_UI     "Build the Qt desktop UIs"   ON)
 
-target_link_libraries(${PROJECT_NAME}
-    PUBLIC 
-        ${Boost_LIBRARIES}
-        OpenSSL::SSL 
-        OpenSSL::Crypto
-)
+# Put every executable in one folder so the UIs can find Server/Client next to them.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-# https://linux.how2shout.com/how-to-install-boost-c-on-ubuntu-20-04-or-22-04/
+# Security hardening applied to every target.
+add_library(monitor_hardening INTERFACE)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(monitor_hardening INTERFACE
+        -Wall -Wextra -Wformat=2 -Wformat-security
+        -fstack-protector-strong
+        $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>)
+    target_link_options(monitor_hardening INTERFACE -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+endif()
 
-# sudo apt update
-# sudo apt install nlohmann-json3-dev
-# sudo apt-get install cmake
+if(MONITOR_BUILD_SERVER OR MONITOR_BUILD_CLIENT)
+    find_package(Boost 1.75 REQUIRED)
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    find_package(nlohmann_json 3.2 REQUIRED)
+endif()
 
-# Qt MySql
-# sudo apt-get update
-# sudo apt-get install libmysqlclient-dev
-# sudo apt-get install qtbase5-dev qtbase5-dev-tools libqt5sql5 libqt5sql5-mysql
-# sudo apt-get install libqt5charts5-dev
+if(MONITOR_BUILD_SERVER)
+    add_subdirectory(Server)
+endif()
+if(MONITOR_BUILD_CLIENT)
+    add_subdirectory(Client)
+endif()
+if(MONITOR_BUILD_UI)
+    if(MONITOR_BUILD_SERVER)
+        add_subdirectory(Server/ServerUI)
+    endif()
+    if(MONITOR_BUILD_CLIENT)
+        add_subdirectory(Client/ClientUI)
+    endif()
+endif()
 
-
-# dpkg -l | grep mysql-server
-# sudo find / -name mysql
-
-
-
+# Dependencies (Ubuntu 22.04+):
+#   sudo apt-get install build-essential cmake libboost-dev libssl-dev nlohmann-json3-dev \
+#        libmysqlcppconn-dev qtbase5-dev libqt5charts5-dev libqt5sql5-mysql

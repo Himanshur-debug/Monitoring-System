@@ -1,216 +1,290 @@
-#include <client.h>
+#include "client.h"
 
-Client* Client::instance = nullptr;
+#include <openssl/ssl.h>
 
-Client* Client::getInstance(){
-    if(instance == nullptr) {
-        instance = new Client();
-        return instance;
-    }
-    return instance;
+#include <algorithm>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <thread>
+
+namespace {
+
+constexpr std::size_t kMaxMessageBytes = 64 * 1024;
+constexpr std::uintmax_t kMaxLogBytes = 1024 * 1024; // rotate client log at 1 MiB
+
+std::string timestamp() {
+    std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    std::ostringstream os;
+    os << std::put_time(&tm, "%Y-%m-%d %H:%M:%S");
+    return os.str();
 }
 
-void Client::initialize(const std::string &ip, const std::string &port, const std::string &conKey, const std::string &serverCrt) {
-    serverIP_ = ip;
-    port_ = port;
-    ConnectionKey_ = conKey;
-    shouldRun_ = true;
-    reconnectAttempts_ = 0;
+std::string fixed2(double v) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(2) << v;
+    return os.str();
+}
 
-    ctx_ = ssl::context {ssl::context::tlsv12_server};
-    ctx_.load_verify_file(serverCrt);
-    ctx_.set_verify_mode(ssl::verify_peer);
+bool isIpAddress(const std::string& host) {
+    beast::error_code ec;
+    net::ip::make_address(host, ec);
+    return !ec;
+}
+
+std::string statusOf(const json& j) {
+    auto it = j.find("status");
+    if (it == j.end()) return {};
+    if (it->is_string()) return it->get<std::string>();
+    if (it->is_number_integer()) return std::to_string(it->get<int>());
+    return {};
+}
+
+} // namespace
+
+std::atomic<bool> Client::stopRequested_{false};
+
+Client::Client(ClientOptions options) : options_(std::move(options)) {
+    if (options_.tlsServerName.empty()) options_.tlsServerName = options_.host;
+}
+
+// Runs a single async operation to completion on the private io_context.
+// Using async ops (instead of blocking calls) lets beast::tcp_stream enforce
+// timeouts, so a stalled server can no longer hang the client forever.
+template <class Initiate>
+beast::error_code Client::await(Initiate&& initiate) {
+    bool done = false;
+    beast::error_code result;
+    initiate([&done, &result](beast::error_code ec, auto&&...) {
+        result = ec;
+        done = true;
+    });
+    if (ioc_.stopped()) ioc_.restart();
+    while (!done && ioc_.run_one() > 0) {
+    }
+    if (!done) result = net::error::operation_aborted;
+    return result;
 }
 
 void Client::connect() {
-    try {
-        std::cout<<"Connection status: "<<std::endl;
-        tcp::resolver resolver(ioc_);
-        auto results = resolver.resolve(serverIP_, port_);
+    // A fresh context/stream per attempt: the previous implementation replaced
+    // ctx_ *after* the stream had been built from it, so the CA file and
+    // verify_peer were never applied (any certificate was accepted), and a
+    // failed stream could not be reused for reconnects.
+    ws_.reset();
+    ctx_ = std::make_unique<ssl::context>(ssl::context::tls_client);
+    SSL_CTX_set_min_proto_version(ctx_->native_handle(), TLS1_2_VERSION);
+    ctx_->set_verify_mode(ssl::verify_peer | ssl::verify_fail_if_no_peer_cert);
+    ctx_->load_verify_file(options_.caFile);
+    ctx_->set_verify_callback(ssl::host_name_verification(options_.tlsServerName));
 
-        boost::asio::connect(stream_.next_layer().next_layer(), results.begin(), results.end());
+    ws_ = std::make_unique<WsStream>(ioc_, *ctx_);
+    buffer_.clear();
 
-        // Handshake with SSL
-        stream_.next_layer().handshake(ssl::stream_base::client);
-        std::cout<<"SSL Handshake: Success"<<std::endl;
-        
-        // Handshake with WebSocket
-        stream_.handshake(serverIP_, "/");
-        std::cout<<"Websocket Handshake: Success "<<std::endl;
-    } catch (const std::exception& e) {
-        //std::cerr << "Connect Exception: " << e.what() << std::endl;
-        throw; // Re-throw the exception to propagate it further if needed
+    if (!isIpAddress(options_.tlsServerName) &&
+        !SSL_set_tlsext_host_name(ws_->next_layer().native_handle(), options_.tlsServerName.c_str())) {
+        throw beast::system_error(beast::error_code(static_cast<int>(::ERR_get_error()),
+                                                    net::error::get_ssl_category()));
+    }
+
+    tcp::resolver resolver(ioc_);
+    auto results = resolver.resolve(options_.host, options_.port);
+
+    auto& tcpLayer = beast::get_lowest_layer(*ws_);
+    tcpLayer.expires_after(options_.ioTimeout);
+    if (auto ec = await([&](auto h) { tcpLayer.async_connect(results, std::move(h)); })) {
+        throw beast::system_error(ec, "connect");
+    }
+
+    tcpLayer.expires_after(options_.ioTimeout);
+    if (auto ec = await([&](auto h) { ws_->next_layer().async_handshake(ssl::stream_base::client, std::move(h)); })) {
+        throw beast::system_error(ec, "TLS handshake");
+    }
+    std::cout << "SSL Handshake: Success" << std::endl;
+
+    ws_->read_message_max(kMaxMessageBytes);
+    ws_->set_option(websocket::stream_base::decorator(
+        [](websocket::request_type& req) { req.set(beast::http::field::user_agent, "MonitoringClient"); }));
+    const std::string hostHeader = options_.host + ":" + options_.port;
+    tcpLayer.expires_after(options_.ioTimeout);
+    if (auto ec = await([&](auto h) { ws_->async_handshake(hostHeader, "/", std::move(h)); })) {
+        throw beast::system_error(ec, "WebSocket handshake");
+    }
+    std::cout << "WebSocket Handshake: Success" << std::endl;
+}
+
+std::string Client::readMessage() {
+    buffer_.clear();
+    beast::get_lowest_layer(*ws_).expires_after(options_.ioTimeout);
+    if (auto ec = await([&](auto h) { ws_->async_read(buffer_, std::move(h)); })) {
+        throw beast::system_error(ec, "read");
+    }
+    return beast::buffers_to_string(buffer_.data());
+}
+
+void Client::writeMessage(const std::string& message) {
+    ws_->text(true);
+    beast::get_lowest_layer(*ws_).expires_after(options_.ioTimeout);
+    if (auto ec = await([&](auto h) { ws_->async_write(net::buffer(message), std::move(h)); })) {
+        throw beast::system_error(ec, "write");
     }
 }
 
-void Client::keyVerification() {
-    // boost::system::error_code write_error;
-    size_t bytes_written = stream_.write(boost::asio::buffer(ConnectionKey_), errorCode);
-
-    if (errorCode) { 
-        handleError(errorCode, "Error sending connection key to the server: ");
-        //std::cerr << "Error sending connection key to the server: " << errorCode.message() << std::endl;
-    } else {
-        
-        char response[1024]; 
-        size_t response_length = stream_.read_some(buffer(response), errorCode); 
-        if (errorCode) { 
-            handleError(errorCode, "Error receiving message from server!!!!!: ");
-            //std::cerr << "Error receiving message from server!!!!!: " << errorCode.message() << std::endl; 
-        } else { 
-            std::string received_message(response, response_length);
-            // Parse JSON
-            json received_json = json::parse(received_message);
-            std::string status = received_json["status"];
-            if(status == "-1") {
-                std::cout << "Verifying Connection key: Failed" << std::endl;
-                exit(0);
-            } else {
-                std::cout << "Verifying Connection key: Success" << std::endl;   
-            }
-        }
+bool Client::authenticate() {
+    writeMessage(options_.authKey);
+    const json reply = json::parse(readMessage(), nullptr, false);
+    if (reply.is_discarded() || statusOf(reply) != "1") {
+        std::cout << "Verifying Connection key: Failed" << std::endl;
+        log("ERROR", "authentication rejected by server");
+        return false;
     }
-    
+    std::cout << "Verifying Connection key: Success" << std::endl;
+    log("INFO", "connected and authenticated to " + options_.host + ":" + options_.port);
+    return true;
 }
 
-void Client::sysInfo() {
-    try {
-        json message_json;
-        message_json["status"] = "1";
-        message_json["hostname"] = getHostname();
-        message_json["macAddress"] = getmacAddress();
-        message_json["ipAddress"] = getIPAddress();
-        message_json["cpu"] = std::to_string(getCPUUsage());
-        message_json["ram"] = std::to_string(getRAMUsage());
-        message_json["netstate"] = getNetworkStats();
-        message_json["hddUtilization"] = getHDDUtilization(); 
-        message_json["idleTime"] = std::to_string(getIdleTime()); 
-
-        responseData = message_json.dump(); 
-        // boost::asio::write(socket, buffer(message), errorCode);
-        // size_t bytes_written = stream_.write(buffer(message), errorCode);
-
-        // if(errorCode) {
-        //     handleError(errorCode, "Error in sending data: ");
-        //     //std::cerr << "Error in sending data: " << errorCode.message() << std::endl;
-        // } else {
-        //     std::cout << "sysinfo sent: " << errorCode.message() << std::endl;
-        // }
-    }
-    catch(const std::exception& e) {
-        std::cout << "Exception: " << e.what() << std::endl;
-    }
-}
-
-void Client::sendData() {
-    try {
-        // boost::asio::write(socket, buffer(message), errorCode);
-        size_t bytes_written = stream_.write(buffer(responseData), errorCode);
-
-        if(errorCode) {
-            handleError(errorCode, "Error in sending data: ");
-            std::string log_message = "Failed: Error in sending data";
-            createLog(log_message);
-            //std::cerr << "Error in sending data: " << errorCode.message() << std::endl;
-        } else {
-            std::cout << "System Information sent: " << errorCode.message() << std::endl;
-            std::string log_message = "success";
-            createLog(log_message);
+bool Client::exchange(const std::string& payload) {
+    // One retry if the server reports it could not store the sample.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        writeMessage(payload);
+        const json reply = json::parse(readMessage(), nullptr, false);
+        if (reply.is_discarded()) {
+            log("WARN", "malformed reply from server");
+            return false;
         }
-    } catch(const std::exception& e) {
-        std::cout << "Exception: " << e.what() << std::endl;
-    }
-
-}
-
-void Client::receiveResponse() {
-    try {
-        char response[1024]; 
-        size_t response_length = stream_.read_some(buffer(response), errorCode); 
-        if (errorCode) { 
-            handleError(errorCode, "Error receiving message from server!!!!!: ");
-            
-            std::string log_message = "error: no feedback from server";
-            createLog(log_message);
-            //std::cerr << "Error receiving message from server!!!!!: " << errorCode.message() << std::endl; 
-        } else { 
-            std::string received_message(response, response_length);
-            // Parse JSON
-            json received_json = json::parse(received_message);
-            std::string status = received_json["status"];
-            if(status == "-1") {
-                std::cout << "Data is Not Reachable to Server....retrying again"<< std::endl; 
-                std::string log_message = "error: data is not reachable to Server";
-                createLog(log_message); 
-                sendData();
-            }
-            std::string message = received_json["message"];
-            std::cout << message << std::endl; 
+        const std::string status = statusOf(reply);
+        const std::string message = reply.value("message", std::string{});
+        if (status == "1") {
+            std::cout << message << std::endl;
+            log("INFO", "sample delivered");
+            return true;
         }
-    }
-    catch(const std::exception& e) {
-        std::cout << "Exception: " << e.what() << std::endl;
-    }
-}
-
-void Client::run() {
-    try
-    {
-        connect();
-        keyVerification();
-        
-        while (shouldRun_)    //
-        {
-            sysInfo();
-            sendData();
-            receiveResponse();
-            std::this_thread::sleep_for(std::chrono::seconds(5));
+        if (status == "-1" && attempt == 0) {
+            std::cout << "Data is not reachable to server... retrying" << std::endl;
+            log("WARN", "server could not store sample, retrying");
+            continue;
         }
+        std::cout << "Server rejected sample: " << message << std::endl;
+        log("WARN", "server rejected sample: " + message);
+        return false;
     }
-    catch (const std::exception& e) 
-    {
-        std::cout<<" Server Not Responding!!!    Retrying..."<< std::endl;
-        // std::cout<<flush;
-        // std::cout << "Exception: " << e.what() << std::endl;
-        std::cout << "\nRetrying...." << std::endl;
-        std::this_thread::sleep_for(std::chrono::seconds(5));
-        if (reconnectAttempts_ < 2 && shouldRun_==true)
-        {
-            reconnectAttempts_++;
-            ioc_.restart();
-            run();  // Reconnect and continue
-        }
-        else
-        {
-            std::cout << "Not Able to Connect" << std::endl;
-        }
-    }
-}
-void Client::handleError(const boost::system::error_code& ec, const std::string& errorMessage) {
-    if (ec == boost::asio::error::eof || ec == boost::asio::ssl::error::stream_truncated) {
-        std::cout << "Connection disconnected From Server." << std::endl;
-        shouldRun_ = false;
-    } else {
-        std::cout << errorMessage<< ec.message() << std::endl;
-    }
-}
-
-void Client::createLog(const std::string& log_message) {
-    try {
-        std::ofstream file("client_log.txt", std::ios_base::app);
-        if (file.is_open()) {
-            file << log_message << std::endl;
-            file.close();
-        } else {
-            std::cout << "Unable to open file: client_log.txt" << std::endl;
-        }
-    } catch (const std::exception& e) {
-        // Handle exceptions
-        std::cout << "Exception occurred while handling log file: ";//<< e.what() << std::endl;
-    }
+    return false;
 }
 
 void Client::disconnect() {
-    return;
+    if (!ws_) return;
+    if (ws_->is_open()) {
+        try {
+            writeMessage(json{{"status", "0"}}.dump());
+            beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(3));
+            await([&](auto h) { ws_->async_close(websocket::close_code::normal, std::move(h)); });
+        } catch (const std::exception&) {
+            // best effort
+        }
+    }
+    beast::error_code ignored;
+    beast::get_lowest_layer(*ws_).socket().close(ignored);
+    ioc_.restart();
+    ioc_.poll(); // flush any cancelled handlers before the stream is destroyed
+    ws_.reset();
 }
 
+Client::SessionResult Client::session() {
+    try {
+        std::cout << "Connecting to " << options_.host << ":" << options_.port << " ..." << std::endl;
+        connect();
+        if (!authenticate()) {
+            disconnect();
+            return SessionResult::AuthFailed;
+        }
+        std::cout << "@status connected" << std::endl;
+
+        while (!stopRequested_) {
+            const SystemSnapshot s = sysInfo_.collect();
+            json msg = {
+                {"status", "1"},
+                {"hostname", s.hostname},
+                {"macAddress", s.macAddress},
+                {"ipAddress", s.ipAddress},
+                {"cpu", fixed2(s.cpu)},
+                {"ram", fixed2(s.ram)},
+                {"hddUtilization", fixed2(s.hdd)},
+                {"netstate", s.networkState},
+                {"idleTime", std::to_string(s.idleSeconds)},
+            };
+            // Machine-readable line consumed by the Qt dashboard.
+            std::cout << "@metrics " << msg.dump() << std::endl;
+            exchange(msg.dump());
+            if (!sleepInterruptible(options_.interval)) break;
+        }
+        disconnect();
+        return SessionResult::Stopped;
+    } catch (const std::exception& e) {
+        std::cout << "Connection error: " << e.what() << std::endl;
+        log("ERROR", e.what());
+        beast::error_code ignored;
+        if (ws_) beast::get_lowest_layer(*ws_).socket().close(ignored);
+        ioc_.restart();
+        ioc_.poll();
+        ws_.reset();
+        return SessionResult::ConnectionLost;
+    }
+}
+
+int Client::run() {
+    int attempts = 0;
+    auto backoff = std::chrono::seconds(2);
+
+    while (!stopRequested_) {
+        const auto started = std::chrono::steady_clock::now();
+        const SessionResult result = session();
+        if (result == SessionResult::Stopped) break;
+        if (result == SessionResult::AuthFailed) {
+            std::cout << "@status auth_failed" << std::endl;
+            return 2;
+        }
+
+        std::cout << "@status disconnected" << std::endl;
+        // A session that stayed up for a while resets the retry budget.
+        if (std::chrono::steady_clock::now() - started > options_.interval * 3) {
+            attempts = 0;
+            backoff = std::chrono::seconds(2);
+        }
+        if (options_.maxReconnectAttempts > 0 && ++attempts > options_.maxReconnectAttempts) {
+            std::cout << "Not able to connect" << std::endl;
+            log("ERROR", "giving up after " + std::to_string(options_.maxReconnectAttempts) + " attempts");
+            return 1;
+        }
+        std::cout << "Server not responding. Retrying in " << backoff.count() << "s..." << std::endl;
+        if (!sleepInterruptible(backoff)) break;
+        backoff = std::min(backoff * 2, options_.maxBackoff);
+    }
+    std::cout << "@status stopped" << std::endl;
+    std::cout << "Client stopped." << std::endl;
+    return 0;
+}
+
+bool Client::sleepInterruptible(std::chrono::seconds duration) const {
+    const auto deadline = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (stopRequested_) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return !stopRequested_;
+}
+
+void Client::log(const std::string& level, const std::string& message) {
+    if (options_.logFile.empty()) return;
+    std::error_code ec;
+    if (std::filesystem::exists(options_.logFile, ec) &&
+        std::filesystem::file_size(options_.logFile, ec) > kMaxLogBytes) {
+        std::filesystem::rename(options_.logFile, options_.logFile + ".1", ec);
+    }
+    std::ofstream file(options_.logFile, std::ios_base::app);
+    if (file) file << timestamp() << " [" << level << "] " << message << '\n';
+}

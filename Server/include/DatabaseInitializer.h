@@ -1,16 +1,29 @@
-// DatabaseInitializer.h
 #pragma once
 
 #include "DatabaseConnector.h"
-#include "DbStructure.h"
 #include "DatabaseHandler.h"
+#include "DbStructure.h"
 
+#include <memory>
+
+// Facade used by the network layer: owns the connection, schema setup and
+// statement cache, and transparently reconnects if MySQL drops the link.
 class DatabaseInitializer {
 public:
-    DatabaseInitializer(const std::string& server, const std::string& username, const std::string& password);
-    bool initializeDatabase();
-    void insertSystemInformation(const std::string& hostname,const std::string& macAddr, const std::string& ipAddr, const std::string& ram, const std::string& cpu, const std::string& idle, const std::string& hdd, const std::string& netw);
+    explicit DatabaseInitializer(DbSettings settings);
+
+    DatabaseInitializer(const DatabaseInitializer&) = delete;
+    DatabaseInitializer& operator=(const DatabaseInitializer&) = delete;
+
+    // Connects and creates the schema; throws on failure.
+    void initializeDatabase();
+
+    // Returns false if the sample could not be stored (after one reconnect attempt).
+    bool insertSystemInformation(const SystemSample& sample);
+
 private:
-    DatabaseConnector dbConnector;
-    DatabaseHandler dbHandler;
+    void open();
+
+    DatabaseConnector connector_;
+    std::unique_ptr<DatabaseHandler> handler_;
 };

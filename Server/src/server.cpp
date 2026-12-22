@@ -1,261 +1,389 @@
-#include <server.h>
-#include <DatabaseInitializer.h>
-#include <string>
+#include "server.h"
 
-std::atomic<bool> Server::running_(true);
-void Server::signalHandler(int signal) {
-    if ((signal == SIGINT || signal == SIGTERM) && running_) {
-        std::cout << "\n\nServer Shutting down.\n\n" << std::endl;
-        running_ = false;
-        
-        exit(0);
-    }
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <utility>
+
+namespace {
+
+constexpr int kMaxInvalidMessages = 5;
+constexpr std::size_t kMaxHostname = 64;
+constexpr std::size_t kMaxIdleTime = 50;
+constexpr std::size_t kMaxNetState = 32;
+
+std::ostream& log() {
+    std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    return std::cout << '[' << std::put_time(&tm, "%H:%M:%S") << "] ";
 }
 
-Server::Server(io_context& io_context_, const std::string &conKey, int port, DatabaseInitializer dbInitializer, const std::string &serverCrt, const std::string &serverKey): ConnectionKey_(conKey),
-    dbInitializer_(dbInitializer), context_(ssl::context::tlsv12), acceptor_(io_context_, tcp::endpoint(tcp::v4(), port)) {
-
-    try {
-        context_.set_options(ssl::context::default_workarounds |
-                                ssl::context::no_sslv2 |
-                                ssl::context::no_sslv3 |
-                                ssl::context::single_dh_use |
-                                ssl::context::no_tlsv1 |
-                                ssl::context::no_tlsv1_1
-        );
-        context_.set_password_callback([](std::size_t max_length, ssl::context::password_purpose purpose) {
-            return "password"; // Set your certificate password here
-        });
-        context_.use_certificate_chain_file(serverCrt);
-        context_.use_private_key_file(serverKey, ssl::context::pem);
-
-        // Verify the certificate
-        context_.set_verify_mode(ssl::verify_peer); // | ssl::verify_fail_if_no_peer_cert);
-        context_.load_verify_file(serverCrt); // Set your CA certificate path here
-
-        // Debugging output
-        context_.set_verify_callback(
-            [](bool preverified, ssl::verify_context& ctx) {
-                if (!preverified) {
-                    X509_STORE_CTX* cts = ctx.native_handle();
-                    int err = X509_STORE_CTX_get_error(cts);
-                    std::cout << "Certificate verification failed with error: " << err << std::endl;
-                }
-                return preverified;
-            }
-        );
-        
-        acceptor_.set_option(boost::asio::socket_base::reuse_address(true));
-
-        std::cout<< "SERVER STARTED..." <<std::endl;
-
-        accept_();
-
-    } catch (const std::exception& e) {
-        std::cout << "SSL context setup error: " << e.what() << std::endl;
-        throw;
+// Constant-time key comparison. Both inputs are hashed first so neither the
+// content nor the length of the configured key leaks through timing.
+bool keysEqual(const std::string& a, const std::string& b) {
+    unsigned char da[EVP_MAX_MD_SIZE];
+    unsigned char db[EVP_MAX_MD_SIZE];
+    unsigned int la = 0;
+    unsigned int lb = 0;
+    if (EVP_Digest(a.data(), a.size(), da, &la, EVP_sha256(), nullptr) != 1 ||
+        EVP_Digest(b.data(), b.size(), db, &lb, EVP_sha256(), nullptr) != 1 || la != lb) {
+        return false;
     }
-
+    return CRYPTO_memcmp(da, db, la) == 0;
 }
 
-void Server::accept_() {
-    try {
-
-        auto new_clientSession = std::make_shared<ClientSession>(static_cast<io_context&>(acceptor_.get_executor().context()), context_, ConnectionKey_, dbInitializer_);
-
-        acceptor_.async_accept(new_clientSession->wsStream().next_layer().lowest_layer(),
-            [this, new_clientSession](const boost::system::error_code& error) {
-                if (!error) {
-                    new_clientSession->start();
-                } else {
-                    std::cout << "Accept error: " << error.message() << std::endl;
-                }
-                accept_();
-            }
-        );
+bool isPrintable(const std::string& s) {
+    for (unsigned char c : s) {
+        if (c < 0x20 || c > 0x7e) return false;
     }
-    catch(const std::exception& e) {
-        std::cout << "Exception in accepting client: " << e.what() << std::endl;
-    }
-    
+    return true;
 }
 
-ClientSession::ClientSession(io_context& io_context, ssl::context& context, std::string conKey, DatabaseInitializer dbInitializer)
-        : ConnectionKey_(conKey), dbInitializer_(dbInitializer), 
-        wsStream_(std::make_unique<websocket::stream<ssl::stream<ip::tcp::socket>>>(io_context, context)), 
-        timeOut(std::make_unique<boost::asio::steady_timer>(io_context)) {}
+bool readString(const json& j, const char* key, std::size_t maxLen, std::string& out) {
+    auto it = j.find(key);
+    if (it == j.end() || !it->is_string()) return false;
+    const auto& s = it->get_ref<const std::string&>();
+    if (s.empty() || s.size() > maxLen || !isPrintable(s)) return false;
+    out = s;
+    return true;
+}
+
+// Accepts a JSON number or a numeric string (optionally suffixed with '%', as
+// sent by older clients) in the range [0, 100].
+bool readPercent(const json& j, const char* key, double& out) {
+    auto it = j.find(key);
+    if (it == j.end()) return false;
+    double value = 0.0;
+    if (it->is_number()) {
+        value = it->get<double>();
+    } else if (it->is_string()) {
+        const auto& s = it->get_ref<const std::string&>();
+        if (s.empty() || s.size() > 32) return false;
+        char* end = nullptr;
+        errno = 0;
+        value = std::strtod(s.c_str(), &end);
+        if (end == s.c_str() || errno != 0) return false;
+        if (*end == '%') ++end;
+        if (*end != '\0') return false;
+    } else {
+        return false;
+    }
+    if (!std::isfinite(value) || value < 0.0 || value > 100.0) return false;
+    out = value;
+    return true;
+}
+
+bool readIdle(const json& j, std::string& out) {
+    auto it = j.find("idleTime");
+    if (it == j.end()) return false;
+    if (it->is_number()) {
+        double v = it->get<double>();
+        if (!std::isfinite(v) || v < 0) return false;
+        std::ostringstream os;
+        os << std::fixed << std::setprecision(0) << v;
+        out = os.str();
+        return true;
+    }
+    return readString(j, "idleTime", kMaxIdleTime, out);
+}
+
+bool normalizeMac(std::string& mac) {
+    if (mac.size() != 17) return false;
+    for (std::size_t i = 0; i < mac.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(mac[i]);
+        if (i % 3 == 2) {
+            if (c != ':' && c != '-') return false;
+            mac[i] = ':';
+        } else {
+            if (!std::isxdigit(c)) return false;
+            mac[i] = static_cast<char>(std::tolower(c));
+        }
+    }
+    return true;
+}
+
+bool isStatusZero(const json& j) {
+    auto it = j.find("status");
+    if (it == j.end()) return false;
+    return (it->is_string() && it->get_ref<const std::string&>() == "0") ||
+           (it->is_number_integer() && it->get<int>() == 0);
+}
+
+json makeReply(const char* status, std::string message) {
+    return json{{"status", status}, {"message", std::move(message)}};
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+Server::Server(net::io_context& ioc, ServerOptions options, DatabaseInitializer& db)
+    : ioc_(ioc),
+      options_(std::move(options)),
+      db_(db),
+      ctx_(ssl::context::tls_server),
+      acceptor_(ioc),
+      activeSessions_(std::make_shared<std::size_t>(0)) {
+    ctx_.set_options(ssl::context::default_workarounds | ssl::context::no_sslv2 |
+                     ssl::context::no_sslv3 | ssl::context::no_tlsv1 |
+                     ssl::context::no_tlsv1_1 | ssl::context::single_dh_use |
+                     ssl::context::no_compression);
+    SSL_CTX_set_min_proto_version(ctx_.native_handle(), TLS1_2_VERSION);
+    // Forward-secret AEAD suites only for TLS 1.2 (TLS 1.3 suites are secure by default).
+    if (SSL_CTX_set_cipher_list(ctx_.native_handle(),
+                                "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!eNULL:!MD5:!SHA1:!DSS") != 1) {
+        throw std::runtime_error("failed to configure TLS cipher list");
+    }
+
+    if (!options_.keyPassword.empty()) {
+        ctx_.set_password_callback(
+            [pw = options_.keyPassword](std::size_t, ssl::context::password_purpose) { return pw; });
+    }
+    ctx_.use_certificate_chain_file(options_.certFile);
+    ctx_.use_private_key_file(options_.keyFile, ssl::context::pem);
+    // Clients authenticate with the shared connection key, not certificates.
+    ctx_.set_verify_mode(ssl::verify_none);
+
+    tcp::endpoint endpoint(net::ip::make_address(options_.bindAddress), options_.port);
+    acceptor_.open(endpoint.protocol());
+    // Must be set before bind() to take effect.
+    acceptor_.set_option(net::socket_base::reuse_address(true));
+    acceptor_.bind(endpoint);
+    acceptor_.listen(net::socket_base::max_listen_connections);
+}
+
+void Server::run() {
+    log() << "SERVER STARTED on " << acceptor_.local_endpoint() << std::endl;
+    doAccept();
+}
+
+void Server::doAccept() {
+    acceptor_.async_accept(ioc_, [this](beast::error_code ec, tcp::socket socket) {
+        if (ec == net::error::operation_aborted) return;
+        if (ec) {
+            log() << "Accept error: " << ec.message() << std::endl;
+        } else if (*activeSessions_ >= options_.maxClients) {
+            log() << "Connection refused: client limit (" << options_.maxClients << ") reached" << std::endl;
+            beast::error_code ignored;
+            socket.close(ignored);
+        } else {
+            std::make_shared<ClientSession>(std::move(socket), ctx_, options_, db_, activeSessions_)->start();
+        }
+        doAccept();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// ClientSession
+// ---------------------------------------------------------------------------
+
+ClientSession::ClientSession(tcp::socket&& socket, ssl::context& ctx, const ServerOptions& options,
+                             DatabaseInitializer& db, std::shared_ptr<std::size_t> activeSessions)
+    : ws_(std::move(socket), ctx),
+      authTimer_(ws_.get_executor()),
+      options_(options),
+      db_(db),
+      activeSessions_(std::move(activeSessions)) {
+    ++*activeSessions_;
+    beast::error_code ec;
+    auto ep = beast::get_lowest_layer(ws_).socket().remote_endpoint(ec);
+    peer_ = ec ? std::string("unknown") : ep.address().to_string() + ":" + std::to_string(ep.port());
+}
+
+ClientSession::~ClientSession() {
+    --*activeSessions_;
+    log() << "Session closed: " << peer_ << (boundMac_.empty() ? "" : " (" + boundMac_ + ")") << std::endl;
+}
 
 void ClientSession::start() {
-    wsStream_->next_layer().async_handshake(ssl::stream_base::server,
-        [this, self = shared_from_this()](const boost::system::error_code& error) {
-            if (!error) {
-                std::cout << "SSL handshake succeeded." << wsStream_->next_layer().lowest_layer().remote_endpoint() << std::endl;
-
-                wsStream_->async_accept(
-                    [this, self = shared_from_this()](const boost::system::error_code& ec) {
-                        if (!ec) {
-                            std::cout << "WebSocket handshake succeeded." << std::endl;
-                            verifyClient();
-
-                        } else {
-                            handleError(ec, "WebSocket handshake failed: ");
-                            // std::cerr << "Socket state: " << (wsStream_->next_layer().next_layer().is_open() ? "Open" : "Closed") << std::endl;
-                            // std::cerr << "Session object: " << (self.use_count() > 1 ? "Alive" : "Destroyed") << std::endl;  
-                        }
-                    });
-            } else {
-                handleError(error, "SSL handshake failed: ");
-            }
-        }
-    );
+    // Bound the TLS handshake so half-open connections cannot pin resources.
+    beast::get_lowest_layer(ws_).expires_after(options_.authTimeout);
+    ws_.next_layer().async_handshake(
+        ssl::stream_base::server,
+        beast::bind_front_handler(&ClientSession::onTlsHandshake, shared_from_this()));
 }
 
-void ClientSession::verifyClient() {
-    wsStream_->async_read(buffer_,
-        [this, self = shared_from_this()](boost::system::error_code ec, std::size_t bytes_transferred) {
-            if (!ec) {
-                
-                std::string receivedKey(beast::buffers_to_string(buffer_.data()));
-                json conKeyError_json;
-                // std::cout<<receivedKey<<receivedKey.size()<<std::endl;
-                if (receivedKey == ConnectionKey_) {
-                    conKeyError_json["status"] = "1";
-                    conKeyError_json["message"] = "Success";
-                    std::cout << " \n \nConnection key is valid. Client is authorized.\n" << std::endl;
+void ClientSession::onTlsHandshake(beast::error_code ec) {
+    if (ec) return logError(ec, "TLS handshake failed");
 
-                    receiveData();
-                } else {
-                    conKeyError_json["status"] = "-1";
-                    conKeyError_json["message"] = "Invalid connection key.....reconnect!!!";
-                    std::cout<<"Invalid connection key"<<std::endl;
-                    // return ;
-                }
+    beast::get_lowest_layer(ws_).expires_never(); // websocket timeouts take over
+    websocket::stream_base::timeout timeouts{};
+    timeouts.handshake_timeout = options_.authTimeout;
+    timeouts.idle_timeout = options_.idleTimeout;
+    timeouts.keep_alive_pings = true;
+    ws_.set_option(timeouts);
+    ws_.set_option(websocket::stream_base::decorator([](websocket::response_type& res) {
+        res.set(beast::http::field::server, "MonitoringServer");
+    }));
+    ws_.read_message_max(options_.maxMessageBytes);
 
-                std::string conKey_message = conKeyError_json.dump();
-                wsStream_->async_write(boost::asio::buffer(conKey_message),
-                    [this](boost::system::error_code ec, std::size_t /*bytes_transferred*/) {
-                        // if (ec) {
-                        //     handleError(ec, "Error sending connection key warning message: ");
-                        // }
-                });
-                if(conKeyError_json["status"] == "-1")  return;
-            } else {
-                handleError(ec, "Error reading connection key: ");
-            }
-        }
-    );
+    ws_.async_accept(beast::bind_front_handler(&ClientSession::onWsAccept, shared_from_this()));
 }
 
-void ClientSession::handleTimeout(const boost::system::error_code& ec) {
-    if (!ec) {
-        // Send warning message to client
-        json warning_json;
-        warning_json["status"] = "-1";
-        warning_json["message"] = "Server is not able to receive any message.";
-        std::string warning_message = warning_json.dump();
-        
-        wsStream_->async_write(boost::asio::buffer(warning_message),
-            [this](boost::system::error_code ec, std::size_t /*bytes_transferred*/) {
-                if (ec) {
-                    handleError(ec, "Error sending warning message: ");
-                 } //else {
-                //     std::cout << "Warning message sent: " << ec.message() << std::endl;
-                // }
-                // Restart the timer
-                timeOut->expires_after(std::chrono::seconds(8));
-                timeOut->async_wait([this, self = shared_from_this()](const boost::system::error_code& ec) { handleTimeout(ec); });
-        });
-    }
+void ClientSession::onWsAccept(beast::error_code ec) {
+    if (ec) return logError(ec, "WebSocket handshake failed");
+    log() << "Client connected: " << peer_ << std::endl;
+
+    authTimer_.expires_after(options_.authTimeout);
+    authTimer_.async_wait([weak = weak_from_this()](beast::error_code ec) {
+        if (auto self = weak.lock()) self->onAuthTimeout(ec);
+    });
+    doRead();
 }
-void ClientSession::receiveData() {
-    while(true) {        
 
-        timeOut->expires_after(std::chrono::seconds(8));
-        timeOut->async_wait([this, self = shared_from_this()](const boost::system::error_code& ec) { handleTimeout(ec); });
-        
-        char received_data[1024]; 
-        
-        wsStream_->async_read_some(buffer(received_data),
-            [this, self = shared_from_this(), &received_data](boost::system::error_code ec, std::size_t bytes_transferred) {
-                timeOut->cancel();
-                if(!ec) {
-                    std::string received_message(received_data, bytes_transferred);
+void ClientSession::onAuthTimeout(beast::error_code ec) {
+    if (ec == net::error::operation_aborted || authenticated_) return;
+    log() << "Authentication timeout: " << peer_ << std::endl;
+    closing_ = true;
+    beast::error_code ignored;
+    beast::get_lowest_layer(ws_).socket().shutdown(tcp::socket::shutdown_both, ignored);
+    beast::get_lowest_layer(ws_).close();
+}
 
-                    // Parse JSON
-                    json received_json = json::parse(received_message);
+void ClientSession::doRead() {
+    ws_.async_read(buffer_, beast::bind_front_handler(&ClientSession::onRead, shared_from_this()));
+}
 
-                    boost::system::error_code error_code;
-                    //Checking connection status
-                    if(received_json["status"] == "0") {
-                        wsStream_->close(websocket::close_code::normal, error_code);
-                        if (error_code){
-                            std::cout << "Error while closing websocket Connection: " << error_code.message() << std::endl;
-                        }        
-                        std::cout << "client disconnected." << std::endl;
-                        return ;
-                    }
-                    std::string hostName = received_json["hostname"];
-                    std::string macaddr = received_json["macAddress"];
-                    std::string ipaddr = received_json["ipAddress"];
-                    std::string cpu = received_json["cpu"];
-                    std::string ram = received_json["ram"];
-                    std::string netstats = received_json["netstate"];
-                    std::string hddUtilization = received_json["hddUtilization"];
-                    std::string idleTime = received_json["idleTime"];
-
-                    std::cout << "host name: "<< hostName << std::endl; 
-                    std::cout << "mac address"<< macaddr << std::endl;
-                    std::cout << "ip address: "<< ipaddr << std::endl; 
-                    std::cout << "CPU: "<< cpu << std::endl; 
-                    std::cout << "RAM: "<< ram << std::endl; 
-                    std::cout << "Network Stats: "<< netstats << std::endl; 
-                    std::cout << "HDD Utilization: "<< hddUtilization << std::endl; 
-                    std::cout << "Idle Time: "<< idleTime << std::endl; 
-                    std::cout << "data received\n\n" << std::endl;
-
-                    // DatabaseInitializer dbInitializer("localhost", "root", "hello World @123");
-                    dbInitializer_.insertSystemInformation(hostName, macaddr, ipaddr, ram, cpu, idleTime, hddUtilization, netstats);
-
-                    // Create JSON to send back
-                    json reply_json;
-                    reply_json["status"] = "1";
-                    reply_json["message"] = "Received message successfully";
-                    
-                    if (std::stod(cpu) > 70.0) {
-                        reply_json["message"] = reply_json["message"].get<std::string>() + "\nCPU usage exceeds 70%.";
-
-                    }
-                    if (std::stod(ram) > 70.0){
-                        reply_json["message"] = reply_json["message"].get<std::string>() + "\nRAM usage exceeds 70%.";
-                    }
-                    if (std::stod(hddUtilization) > 70.0){
-                        reply_json["message"] = reply_json["message"].get<std::string>() + "\nHDD utilization exceeds 70%.";
-                    }
-                    
-                    std::string reply_message = reply_json.dump();
-
-                    wsStream_->async_write(boost::asio::buffer(reply_message),
-                        [this, self = shared_from_this()](boost::system::error_code ec, std::size_t /*bytes_transferred*/) {
-                            if (ec) {
-                                handleError(ec, "Error sending reply message: ");
-                            } else {
-                                std::cout << " reply message sent: " << ec.message() << std::endl;
-                                receiveData();
-                            }
-                    });
-                
-                } else {
-                    handleError(ec, "Error reading sysinfo: " );
-                }
-        });
+void ClientSession::onRead(beast::error_code ec, std::size_t) {
+    if (ec) {
+        if (!closing_) logError(ec, "Read failed");
         return;
     }
+    std::string message = beast::buffers_to_string(buffer_.data());
+    buffer_.consume(buffer_.size());
+
+    if (!authenticated_) {
+        handleAuth(message);
+    } else {
+        handleMetrics(message);
+    }
+    if (!closing_) doRead();
 }
 
-void ClientSession::handleError(const boost::system::error_code& ec, const std::string& errorMessage) {
-    if (ec == boost::asio::error::eof || ec == boost::asio::ssl::error::stream_truncated) {
-        std::cout << "Client disconnected." << std::endl;
+void ClientSession::handleAuth(const std::string& message) {
+    if (keysEqual(message, options_.authKey)) {
+        authenticated_ = true;
+        authTimer_.cancel();
+        log() << "Client authorized: " << peer_ << std::endl;
+        send(makeReply("1", "Success"));
     } else {
-        std::cout << errorMessage<< ec.message() << std::endl;
+        log() << "Invalid connection key from " << peer_ << std::endl;
+        closing_ = true;
+        send(makeReply("-1", "Invalid connection key"), /*closeAfter=*/true);
+    }
+}
+
+void ClientSession::handleMetrics(const std::string& message) {
+    const json payload = json::parse(message, nullptr, /*allow_exceptions=*/false);
+
+    auto reject = [this](const std::string& why) {
+        log() << "Rejected message from " << peer_ << ": " << why << std::endl;
+        if (++invalidMessages_ >= kMaxInvalidMessages) {
+            closing_ = true;
+            send(makeReply("-2", "Too many invalid messages"), true);
+        } else {
+            send(makeReply("-2", "Invalid payload: " + why));
+        }
+    };
+
+    if (payload.is_discarded() || !payload.is_object()) return reject("malformed JSON");
+
+    if (isStatusZero(payload)) {
+        log() << "Client requested disconnect: " << peer_ << std::endl;
+        closing_ = true;
+        if (writeQueue_.empty()) closeGracefully();
+        else closeAfterFlush_ = true;
+        return;
+    }
+
+    SystemSample s;
+    if (!readString(payload, "hostname", kMaxHostname, s.hostname)) return reject("hostname");
+    if (!readString(payload, "macAddress", 17, s.macAddress) || !normalizeMac(s.macAddress))
+        return reject("macAddress");
+    if (!readString(payload, "ipAddress", 45, s.ipAddress)) return reject("ipAddress");
+    beast::error_code ipEc;
+    net::ip::make_address(s.ipAddress, ipEc);
+    if (ipEc) return reject("ipAddress");
+    if (!readPercent(payload, "cpu", s.cpu)) return reject("cpu");
+    if (!readPercent(payload, "ram", s.ram)) return reject("ram");
+    if (!readPercent(payload, "hddUtilization", s.hdd)) return reject("hddUtilization");
+    if (!readString(payload, "netstate", kMaxNetState, s.networkState)) return reject("netstate");
+    if (!readIdle(payload, s.idleTime)) return reject("idleTime");
+
+    // A session reports for exactly one machine; stops one key holder from
+    // interleaving data for arbitrary hosts on the same connection.
+    if (boundMac_.empty()) {
+        boundMac_ = s.macAddress;
+    } else if (boundMac_ != s.macAddress) {
+        return reject("macAddress changed during session");
+    }
+
+    if (!db_.insertSystemInformation(s)) {
+        send(makeReply("-1", "Server could not store data"));
+        return;
+    }
+
+    std::ostringstream line;
+    line << std::fixed << std::setprecision(1) << s.hostname << " (" << s.macAddress << ", " << s.ipAddress
+         << ")  CPU " << s.cpu << "%  RAM " << s.ram << "%  HDD " << s.hdd << "%  net " << s.networkState;
+    log() << line.str() << std::endl;
+
+    std::string reply = "Received message successfully";
+    const double t = options_.alertThreshold;
+    std::ostringstream thr;
+    thr << std::setprecision(3) << t;
+    if (s.cpu > t) reply += "\nCPU usage exceeds " + thr.str() + "%.";
+    if (s.ram > t) reply += "\nRAM usage exceeds " + thr.str() + "%.";
+    if (s.hdd > t) reply += "\nHDD utilization exceeds " + thr.str() + "%.";
+    send(makeReply("1", std::move(reply)));
+}
+
+void ClientSession::send(json reply, bool closeAfter) {
+    if (closeAfter) closeAfterFlush_ = true;
+    writeQueue_.push_back(reply.dump());
+    if (writeQueue_.size() == 1) doWrite();
+}
+
+void ClientSession::doWrite() {
+    ws_.text(true);
+    ws_.async_write(net::buffer(writeQueue_.front()),
+                    beast::bind_front_handler(&ClientSession::onWrite, shared_from_this()));
+}
+
+void ClientSession::onWrite(beast::error_code ec, std::size_t) {
+    if (ec) return logError(ec, "Write failed");
+    writeQueue_.pop_front();
+    if (!writeQueue_.empty()) {
+        doWrite();
+    } else if (closeAfterFlush_) {
+        closeGracefully();
+    }
+}
+
+void ClientSession::closeGracefully() {
+    closeAfterFlush_ = false;
+    ws_.async_close(websocket::close_code::normal, [self = shared_from_this()](beast::error_code) {});
+}
+
+void ClientSession::logError(const beast::error_code& ec, const char* what) const {
+    if (ec == websocket::error::closed || ec == net::error::eof || ec == ssl::error::stream_truncated ||
+        ec == net::error::operation_aborted) {
+        log() << "Client disconnected: " << peer_ << std::endl;
+    } else if (ec == beast::error::timeout) {
+        log() << "Client timed out: " << peer_ << std::endl;
+    } else {
+        log() << what << " (" << peer_ << "): " << ec.message() << std::endl;
     }
 }

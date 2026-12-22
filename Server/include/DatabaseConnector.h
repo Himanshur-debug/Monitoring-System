@@ -1,20 +1,36 @@
 #pragma once
-#include <string>
-#include <mysql_driver.h>
+
 #include <cppconn/connection.h>
 
+#include <memory>
+#include <string>
+
+struct DbSettings {
+    std::string host = "127.0.0.1";
+    unsigned short port = 3306;
+    std::string user;
+    std::string password;
+    std::string schema = "Sysmonitor";
+};
+
+// Owns the MySQL connection and knows how to (re)establish it.
 class DatabaseConnector {
 public:
-    sql::Connection *dbConnection;
-    DatabaseConnector(const std::string &server_, const std::string &username_, const std::string &password_);
-    bool connectToDatabase();
-    void disconnectFromDatabase();
+    explicit DatabaseConnector(DbSettings settings);
+    ~DatabaseConnector();
+
+    DatabaseConnector(const DatabaseConnector&) = delete;
+    DatabaseConnector& operator=(const DatabaseConnector&) = delete;
+
+    // Opens a fresh connection; throws sql::SQLException on failure.
+    void connect();
+    bool isConnected() const;
+    void disconnect();
+
+    sql::Connection& connection();
+    const DbSettings& settings() const { return settings_; }
 
 private:
-    sql::mysql::MySQL_Driver *driver;
-    std::string server;
-    std::string username;
-    std::string password;
+    DbSettings settings_;
+    std::unique_ptr<sql::Connection> connection_;
 };
- // DATABASE_CONNECTOR_H
-

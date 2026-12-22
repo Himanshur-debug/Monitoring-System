@@ -1,0 +1,20 @@
+{
+  "database": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "user": "monitor_user",
+    "password": "",
+    "name": "Sysmonitor"
+  },
+  "server": {
+    "bindAddress": "0.0.0.0",
+    "port": 8080,
+    "authKey": "",
+    "alertThreshold": 70.0,
+    "maxClients": 256
+  },
+  "tls": {
+    "certificate": "../Certificates/server.crt",
+    "privateKey": "../Certificates/server.key"
+  }
+}

@@ -1,93 +1,52 @@
-# This file is used to ignore files which are generated
-# ----------------------------------------------------------------------------
-
-# Compiled object files
+# Build outputs
+build/
+dist/
 *.o
 *.obj
-
-# Compiled dynamic libraries
-*.dll
+*.a
 *.so
+*.so.*
+*.dll
 *.dylib
-
-# Executables
 *.exe
 *.out
 
-# Ignore build directories
-build/
-dist/
-Client/build-ClientUI-Desktop-Debug/
-Server/build-ServerUI-Desktop-Debug/
+# Local secrets, certificates, configs and runtime logs (never commit)
+Certificates/*.key
+Certificates/*.crt
+Certificates/*.pem
+Server/config.json
+Client/config.json
+**/client_log.txt*
 
+# IDE / Qt Creator user files
+*.user
+*.pro.user*
+CMakeLists.txt.user*
 .vscode/
+.idea/
+Client/build-*/
+Server/build-*/
 
-*~
-*.autosave
-*.a
-*.core
+# Qt / CMake generated files
 *.moc
-*.o
-*.obj
-*.orig
-*.rej
-*.so
-*.so.*
-*_pch.h.cpp
-*_resource.rc
-*.qm
-.#*
-*.*#
-core
-!core/
-tags
-.DS_Store
-.directory
-*.debug
-Makefile*
-*.prl
-*.app
 moc_*.cpp
 ui_*.h
 qrc_*.cpp
-Thumbs.db
-*.res
-*.rc
+*.qm
+Makefile*
 /.qmake.cache
 /.qmake.stash
 
-# qtcreator generated files
-*.pro.user*
-
-# xemacs temporary files
-*.flc
-
-# Vim temporary files
+# OS / Editor backups
+*~
+*.autosave
+*.orig
+*.rej
 .*.swp
-
-# Visual Studio generated files
-*.ib_pdb_index
-*.idb
-*.ilk
-*.pdb
-*.sln
-*.suo
-*.vcproj
-*vcproj.*.*.user
-*.ncb
-*.sdf
-*.opensdf
-*.vcxproj
-*vcxproj.*
-
-# MinGW generated files
-*.Debug
-*.Release
-
-# Python byte code
-*.pyc
-
-# Binaries
-# --------
-*.dll
-*.exe
+.DS_Store
+.directory
+Thumbs.db
+core
+!core/
+tags

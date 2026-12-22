@@ -1,70 +1,29 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.16)
 
-project(ClientUI VERSION 0.1 LANGUAGES CXX)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(ClientUI VERSION 1.0 LANGUAGES CXX)
+    set(CMAKE_CXX_STANDARD 17)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+endif()
 
-set(CMAKE_INCLUDE_CURRENT_DIR ON)
-
-set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
-
-set(CMAKE_CXX_STANDARD 11)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(QT NAMES Qt6 Qt5 COMPONENTS Widgets REQUIRED)
 find_package(Qt${QT_VERSION_MAJOR} COMPONENTS Widgets REQUIRED)
 
-set(PROJECT_SOURCES
-        main.cpp
-        mainwindow.cpp
-        mainwindow.h
-        mainwindow.ui
+add_executable(ClientUI
+    main.cpp
+    mainwindow.cpp
+    mainwindow.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Common/Theme.h
 )
 
-if(${QT_VERSION_MAJOR} GREATER_EQUAL 6)
-    qt_add_executable(ClientUI
-        MANUAL_FINALIZATION
-        ${PROJECT_SOURCES}
-    )
-# Define target properties for Android with Qt 6 as:
-#    set_property(TARGET ClientUI APPEND PROPERTY QT_ANDROID_PACKAGE_SOURCE_DIR
-#                 ${CMAKE_CURRENT_SOURCE_DIR}/android)
-# For more information, see https://doc.qt.io/qt-6/qt-add-executable.html#target-creation
-else()
-    if(ANDROID)
-        add_library(ClientUI SHARED
-            ${PROJECT_SOURCES}
-        )
-# Define properties for Android with Qt 5 after find_package() calls as:
-#    set(ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android")
-    else()
-        add_executable(ClientUI
-            ${PROJECT_SOURCES}
-        )
-    endif()
-endif()
-
+target_include_directories(ClientUI PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../Common)
 target_link_libraries(ClientUI PRIVATE Qt${QT_VERSION_MAJOR}::Widgets)
-
-set_target_properties(ClientUI PROPERTIES
-    MACOSX_BUNDLE_GUI_IDENTIFIER my.example.com
-    MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
-    MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
-    MACOSX_BUNDLE TRUE
-    WIN32_EXECUTABLE TRUE
-)
-
-if(QT_VERSION_MAJOR EQUAL 6)
-    qt_finalize_executable(ClientUI)
+if(TARGET monitor_hardening)
+    target_link_libraries(ClientUI PRIVATE monitor_hardening)
 endif()
 
-
-
-set(CONFIG_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../)
-configure_file(${CONFIG_DIR}/config.json ${CMAKE_CURRENT_BINARY_DIR}/config.json COPYONLY)
-
-set(CERTIFICATE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../Certificates)
-configure_file(${CERTIFICATE_DIR}/server.crt ${CMAKE_CURRENT_BINARY_DIR}/server.crt COPYONLY)
-
-set(CLIENT_EXECUTABLE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../build/Client)
-configure_file(${CLIENT_EXECUTABLE_DIR}/Client ${CMAKE_CURRENT_BINARY_DIR}/Client COPYONLY)
+# The UI launches the `Client` executable located next to it (both are placed in
+# <build>/bin by the top-level CMakeLists). Configuration and certificates are
+# chosen at runtime and are intentionally NOT copied into the build tree.

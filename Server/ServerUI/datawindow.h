@@ -1,36 +1,38 @@
 #ifndef DATAWINDOW_H
 #define DATAWINDOW_H
 
-#include <QMainWindow>
+#include <QComboBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QSqlQueryModel>
 #include <QTableView>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QSqlTableModel>
-#include <QPushButton>
+#include <QWidget>
 
-class DataWindow : public QMainWindow {
+// Read-only explorer for client_details and system_Info with safe filtering and CSV export.
+class DataWindow : public QWidget {
     Q_OBJECT
 
 public:
-    explicit DataWindow(QWidget *parent = nullptr, QSqlDatabase *db=nullptr);
-    ~DataWindow();
+    explicit DataWindow(const QString& connectionName, QWidget* parent = nullptr);
+
+public slots:
+    void refresh();
+    void clear();
+
+signals:
+    void statusMessage(const QString& message);
 
 private slots:
+    void exportCsv();
 
 private:
-    QTableView *tableView;
-    QSqlTableModel *model;
-    QPushButton *buttonClient_details;
-    QPushButton *buttonSystem_Info;
-    QPushButton *buttonGraph;
-    QSqlDatabase *db;
-
-    void dbConnect();
-    void setupUi();
-    void fetchData(const QString &tableName);
-    void createGraph();
+    QString connectionName_;
+    QComboBox* tableCombo_;
+    QLineEdit* filterEdit_;
+    QComboBox* limitCombo_;
+    QLabel* countLabel_;
+    QTableView* tableView_;
+    QSqlQueryModel* model_;
 };
 
-#endif
-
-
+#endif // DATAWINDOW_H

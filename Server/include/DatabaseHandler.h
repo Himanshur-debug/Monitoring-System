@@ -1,22 +1,33 @@
 #pragma once
-#include <string>
-#include <cppconn/prepared_statement.h>
+
 #include <cppconn/connection.h>
-#include <cppconn/resultset.h>
-#include <cppconn/statement.h>
-#include <stdexcept>
-#include <mysql_driver.h>
+#include <cppconn/prepared_statement.h>
 
+#include <memory>
+#include <string>
 
+struct SystemSample {
+    std::string hostname;
+    std::string macAddress;
+    std::string ipAddress;
+    double cpu = 0.0;
+    double ram = 0.0;
+    double hdd = 0.0;
+    std::string idleTime;
+    std::string networkState;
+};
+
+// Executes the (pre-compiled) statements used on the hot path.
 class DatabaseHandler {
 public:
-    DatabaseHandler(sql::Connection *dbConnection);
-    void insertClientDetail(const std::string &macAddr, const std::string &sys_n);
-    // int getClientID(const std::string &macAddr);
-    int insertSysteminfo(const std::string &macAddr, const std::string &ipAddr, const std::string &ram, const std::string &cpu, const std::string &idle, const std::string &hdd, const std::string &netw);
-    bool clientExists(const std::string &macAddr);
+    explicit DatabaseHandler(sql::Connection& connection);
+
+    void upsertClient(const std::string& macAddr, const std::string& hostname);
+    void insertSample(const SystemSample& sample);
 
 private:
-    sql::Connection *dbConnection;
-};// DATABASE_HANDLER_H
-
+    // Prepared once per connection and reused for every sample instead of
+    // being re-parsed by MySQL on each message.
+    std::unique_ptr<sql::PreparedStatement> upsertClient_;
+    std::unique_ptr<sql::PreparedStatement> insertSample_;
+};

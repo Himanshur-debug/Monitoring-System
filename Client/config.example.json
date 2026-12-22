@@ -1,0 +1,14 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "authKey": "",
+    "tlsServerName": "127.0.0.1"
+  },
+  "tls": {
+    "caCertificate": "../Certificates/server.crt"
+  },
+  "intervalSeconds": 5,
+  "maxReconnectAttempts": 0,
+  "logFile": "client_log.txt"
+}

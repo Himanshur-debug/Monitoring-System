@@ -1,63 +1,75 @@
 #pragma once
 
-#include <iostream>
-#include <fstream>
 #include <boost/asio.hpp>
-// #include <boost/beast/core.hpp>
+#include <boost/asio/ssl.hpp>
+#include <boost/beast/core.hpp>
 #include <boost/beast/ssl.hpp>
 #include <boost/beast/websocket.hpp>
-#include <string>
-#include <cstdlib>
-#include <stdlib.h>
-#include <cstdio>
-#include <ctime>
-#include <thread>
-#include <csignal>
+#include <boost/beast/websocket/ssl.hpp>
 #include <nlohmann/json.hpp>
 
-#include<sys_info.h>
- 
-using namespace boost::asio;
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <string>
+
+#include "sys_info.h"
+
+namespace net = boost::asio;
 namespace beast = boost::beast;
 namespace websocket = beast::websocket;
-using tcp = boost::asio::ip::tcp;
 namespace ssl = boost::asio::ssl;
+using tcp = boost::asio::ip::tcp;
 using json = nlohmann::json;
 
+struct ClientOptions {
+    std::string host = "127.0.0.1";
+    std::string port = "8080";
+    std::string authKey;
+    std::string caFile;          // certificate (or CA) used to verify the server
+    std::string tlsServerName;   // name expected in the server certificate (defaults to host)
+    std::chrono::seconds interval{5};
+    std::chrono::seconds ioTimeout{15};
+    std::chrono::seconds maxBackoff{60};
+    int maxReconnectAttempts = 0; // 0 = keep retrying forever
+    std::string logFile = "client_log.txt";
+};
+
 class Client {
-    private:
-        static Client* instance;
-        std::string serverIP_;
-        std::string port_;
-        std::string ConnectionKey_;
+public:
+    explicit Client(ClientOptions options);
 
-        boost::asio::io_context ioc_;
-        ssl::context ctx_;
-        websocket::stream<beast::ssl_stream<tcp::socket>> stream_;
-        boost::system::error_code errorCode;
-        // beast::flat_buffer buffer_;
-        std::string responseData;
-        bool shouldRun_;
-        int reconnectAttempts_;
+    // Blocks until stop() is requested, authentication fails, or the retry
+    // budget is exhausted. Returns a process exit code.
+    int run();
 
-        Client(): ctx_(ssl::context::tlsv12_client), stream_(ioc_, ctx_){};
-        void handleError(const boost::system::error_code& ec, const std::string& errorMessage);
+    // Async-signal-safe.
+    static void requestStop() noexcept { stopRequested_ = true; }
 
-        void connect();
-        void keyVerification();
-        void sysInfo();
-        void sendData();
-        void receiveResponse();
-        void disconnect();
-        void createLog(const std::string& log_message);
+private:
+    using WsStream = websocket::stream<beast::ssl_stream<beast::tcp_stream>>;
 
-        ~Client();
-    public:
-        Client(const Client&) = delete;
-        void operator=(const Client&) = delete;
+    enum class SessionResult { Stopped, AuthFailed, ConnectionLost };
 
-        static Client* getInstance();
-        void initialize(const std::string &ip, const std::string &port, const std::string &conKey, const std::string &serverCrt);
-        
-        void run();
+    SessionResult session();
+    void connect();
+    bool authenticate();
+    bool exchange(const std::string& payload);
+    void disconnect();
+    std::string readMessage();
+    void writeMessage(const std::string& message);
+    bool sleepInterruptible(std::chrono::seconds duration) const;
+    void log(const std::string& level, const std::string& message);
+
+    template <class Initiate>
+    beast::error_code await(Initiate&& initiate);
+
+    ClientOptions options_;
+    net::io_context ioc_;
+    std::unique_ptr<ssl::context> ctx_;
+    std::unique_ptr<WsStream> ws_;
+    beast::flat_buffer buffer_;
+    SystemInfo sysInfo_;
+
+    static std::atomic<bool> stopRequested_;
 };

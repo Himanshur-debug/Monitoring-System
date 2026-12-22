@@ -1,15 +1,14 @@
 #pragma once
-#include <string>
-#include <mysql_driver.h>
+
 #include <cppconn/connection.h>
-using namespace sql;
+
+#include <string>
+
+// Creates the schema and tables used by the monitoring server.
 class DbStructure {
 public:
-    static DbStructure &getInstance(sql::Connection *dbConnection);
-    void CreateDb();
-    void CreateTables();
+    // Throws std::invalid_argument if `schema` is not a safe SQL identifier.
+    static void ensure(sql::Connection& connection, const std::string& schema);
 
-private:
-    DbStructure(sql::Connection *dbConnection);
-    sql::Connection *dbConnection;
+    static bool isSafeIdentifier(const std::string& name);
 };
