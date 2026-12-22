@@ -119,6 +119,11 @@ void MainWindow::setupUi() {
 
     // Main tabs ---------------------------------------------------------------
     tabs_ = new QTabWidget(central);
+    {
+        QFont tabFont = tabs_->tabBar()->font();
+        tabFont.setWeight(QFont::DemiBold);
+        tabs_->tabBar()->setFont(tabFont);
+    }
 
     overviewPage_ = new OverviewPage(kDbConnName, tabs_);
     graphPage_ = new GraphWindow(kDbConnName, tabs_);

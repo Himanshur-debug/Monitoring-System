@@ -66,7 +66,8 @@ OverviewPage::OverviewPage(const QString& connectionName, QWidget* parent)
     table_->setSortingEnabled(true);
     table_->verticalHeader()->setVisible(false);
     table_->horizontalHeader()->setStretchLastSection(true);
-    table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    table_->horizontalHeader()->setMinimumSectionSize(80);
     root->addWidget(table_, 1);
 
     connect(refreshButton, &QPushButton::clicked, this, &OverviewPage::refresh);
@@ -176,5 +177,9 @@ void OverviewPage::refresh() {
         cpuCard_->clear();
     }
     alertsCard_->setText(QString::number(alerts), alerts == 0 ? tr("All systems healthy") : tr("Machines >= 70%"));
+    table_->resizeColumnsToContents();
+    for (int col = 0; col < model_->columnCount() - 1; ++col) {
+        table_->setColumnWidth(col, table_->columnWidth(col) + 10);
+    }
     updatedLabel_->setText(tr("Updated %1").arg(now.toString("HH:mm:ss")));
 }
